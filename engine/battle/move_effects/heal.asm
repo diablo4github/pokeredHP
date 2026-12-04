@@ -21,28 +21,8 @@ HealEffect_:
 	ld a, b
 	cp REST
 	jr nz, .healHP
-	push hl
-	push de
-	push af
-	ld c, 50
-	call DelayFrames
-	ld hl, wBattleMonStatus
-	ldh a, [hWhoseTurn]
-	and a
-	jr z, .restEffect
-	ld hl, wEnemyMonStatus
-.restEffect
-	ld a, [hl]
-	and a
-	ld [hl], 2 ; clear status and set number of turns asleep to 2
-	ld hl, StartedSleepingEffect ; if mon didn't have an status
-	jr z, .printRestText
-	ld hl, FellAsleepBecameHealthyText ; if mon had an status
-.printRestText
-	call PrintText
-	pop af
-	pop de
-	pop hl
+	xor a ; set Z so Rest heals to full, without causing sleep
+	jr .healHP
 .healHP
 	ld a, [hld]
 	ld [wHPBarMaxHP], a
@@ -106,14 +86,6 @@ HealEffect_:
 	call DelayFrames
 	ld hl, PrintButItFailedText_
 	jp EffectCallBattleCore
-
-StartedSleepingEffect:
-	text_far _StartedSleepingEffect
-	text_end
-
-FellAsleepBecameHealthyText:
-	text_far _FellAsleepBecameHealthyText
-	text_end
 
 RegainedHealthText:
 	text_far _RegainedHealthText
