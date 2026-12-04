@@ -2667,6 +2667,9 @@ SelectMenuItem:
 	ld a, [hl]
 	ld [wPlayerSelectedMove], a
 	xor a
+	ldh [hWhoseTurn], a
+	call GetCurrentMove ; damaging moves are Hyper Beam before turn order
+	xor a
 	ret
 .disabled
 	ld hl, MoveDisabledText
@@ -2999,6 +3002,13 @@ SelectEnemyMove:
 	jr z, .chooseRandomMove ; move non-existent, try again
 .done
 	ld [wEnemySelectedMove], a
+	cp STRUGGLE
+	ret z
+	cp CANNOT_MOVE
+	ret z
+	ld a, $1
+	ldh [hWhoseTurn], a
+	call GetCurrentMove ; damaging moves are Hyper Beam before turn order
 	ret
 .linkedOpponentUsedStruggle
 	ld a, STRUGGLE
@@ -5000,7 +5010,13 @@ ReloadMoveData:
 	ld bc, MOVE_LENGTH
 	call AddNTimes
 	ld a, BANK(Moves)
+	push de
 	call FarCopyData ; copy the move's stats
+	pop de
+	call MakeOffensiveMoveHyperBeam
+	ld a, [de]
+	ld [wNamedObjectIndex], a
+	call RememberSelectedMove
 	call IncrementMovePP
 ; the follow two function calls are used to reload the move name
 	call GetMoveName
@@ -5144,13 +5160,31 @@ AdjustDamageForMoveType:
 	push hl
 	push bc
 	inc hl
+	ld a, [hl] ; a = damage multiplier
+	ldh [hMultiplier], a
+	push af ; keep this pair's factor; Multiply/Divide reuse the hardware math regs
 	ld a, [wDamageMultipliers]
 	and 1 << BIT_STAB_DAMAGE
 	ld b, a
-	ld a, [hl] ; a = damage multiplier
-	ldh [hMultiplier], a
-	add b
+	ld a, [wDamageMultipliers]
+	and EFFECTIVENESS_MASK
+	ldh [hMultiplicand + 2], a
+	xor a
+	ldh [hMultiplicand], a
+	ldh [hMultiplicand + 1], a
+	push bc
+	call Multiply
+	ld a, 10
+	ldh [hDivisor], a
+	ld b, 4
+	call Divide
+	pop bc
+	ldh a, [hQuotient + 3]
+	and EFFECTIVENESS_MASK
+	or b ; preserve the STAB flag while storing the running product
 	ld [wDamageMultipliers], a
+	pop af
+	ldh [hMultiplier], a
 	xor a
 	ldh [hMultiplicand], a
 	ld hl, wDamage
@@ -5182,7 +5216,31 @@ AdjustDamageForMoveType:
 	inc hl
 	jp .loop
 .done
-	ret
+; Hyper Beam is also the attacker's second type. Mono-types store the same id twice.
+	ldh a, [hWhoseTurn]
+	and a
+	ld a, [wPlayerMoveNum]
+	ld hl, wBattleMonType
+	jr z, .secondAttackingType
+	ld a, [wEnemyMoveNum]
+	ld hl, wEnemyMonType
+.secondAttackingType
+	cp HYPER_BEAM
+	ret nz
+	ld a, [hli]
+	ld b, a
+	ld a, [hl]
+	cp b
+	ret z
+	ld b, a
+	ld a, [wMoveType]
+	cp b
+	ret z ; the second type was already applied
+	ld a, b
+	ld [wMoveType], a
+	ld b, a
+	ld hl, TypeEffects
+	jp .loop
 
 ; function to tell how effective the type of an enemy attack is on the player's current pokemon
 ; this doesn't take into account the effects that dual types can have
@@ -5190,6 +5248,66 @@ AdjustDamageForMoveType:
 ; the result is stored in [wTypeEffectiveness]
 ; as far is can tell, this is only used once in some AI code to help decide which move to use
 AIGetTypeEffectiveness:
+	ld a, [wEnemyMoveNum]
+	cp HYPER_BEAM
+	jr nz, .singleType
+	ld hl, wEnemyMonType
+	ld a, [hli]
+	ld d, a                    ; d = attacker type 1
+	ld e, [hl]                 ; e = attacker type 2
+	ld hl, wBattleMonType
+	ld a, [hli]
+	ld b, a                    ; b = defender type 1
+	ld c, [hl]                 ; c = defender type 2
+	ld a, EFFECTIVE
+	ld [wTypeEffectiveness], a
+	call .applyAttackerType
+	ld a, d
+	cp e
+	ret z
+	ld d, e
+.applyAttackerType
+	ld hl, TypeEffects
+.hyperLoop
+	ld a, [hli]
+	cp -1
+	ret z
+	cp d
+	jr nz, .hyperSkipDefender
+	ld a, [hli]
+	cp b
+	jr z, .hyperMatch
+	cp c
+	jr z, .hyperMatch
+	jr .hyperNext
+.hyperSkipDefender
+	inc hl
+.hyperNext
+	inc hl
+	jr .hyperLoop
+.hyperMatch
+	push hl
+	push bc
+	push de
+	ld a, [hl]
+	ldh [hMultiplier], a
+	ld a, [wTypeEffectiveness]
+	ldh [hMultiplicand + 2], a
+	xor a
+	ldh [hMultiplicand], a
+	ldh [hMultiplicand + 1], a
+	call Multiply
+	ld a, 10
+	ldh [hDivisor], a
+	ld b, 4
+	call Divide
+	ldh a, [hQuotient + 3]
+	ld [wTypeEffectiveness], a
+	pop de
+	pop bc
+	pop hl
+	jr .hyperNext
+.singleType
 	ld a, [wEnemyMoveType]
 	ld d, a                    ; d = type of enemy move
 	ld hl, wBattleMonType
@@ -5957,6 +6075,71 @@ CheckEnemyStatusConditions:
 	and a ; clear Z flag
 	ret
 
+; [de] = move struct just copied from Moves.
+; Damaging moves resolve as Hyper Beam. Its offensive type is the attacker's
+; first type; AdjustDamageForMoveType also applies a different second type.
+; Struggle stays Struggle so a Pokémon with no PP can still act.
+MakeOffensiveMoveHyperBeam:
+	ld a, [de]
+	cp STRUGGLE
+	ret z
+	cp HYPER_BEAM
+	jr z, .retype
+	ld h, d
+	ld l, e
+	inc hl
+	ld a, [hli] ; effect
+	ld b, a
+	ld a, [hl] ; power
+	and a
+	jr nz, .useHyperBeam
+	ld a, b
+	cp SPECIAL_DAMAGE_EFFECT
+	jr z, .useHyperBeam
+	cp SUPER_FANG_EFFECT
+	jr z, .useHyperBeam
+	cp OHKO_EFFECT
+	jr z, .useHyperBeam
+	cp BIDE_EFFECT
+	ret nz
+.useHyperBeam
+	push de
+	ld a, HYPER_BEAM - 1
+	ld hl, Moves
+	ld bc, MOVE_LENGTH
+	call AddNTimes
+	pop de
+	push de
+	ld a, BANK(Moves)
+	ld bc, MOVE_LENGTH
+	call FarCopyData
+	pop de
+.retype
+	ld h, d
+	ld l, e
+	ld bc, MOVE_TYPE
+	add hl, bc
+	ldh a, [hWhoseTurn]
+	and a
+	ld a, [wBattleMonType1]
+	jr z, .gotAttackerType
+	ld a, [wEnemyMonType1]
+.gotAttackerType
+	ld [hl], a
+	ret
+
+; Write the move id in [de] back over the selected-move byte for this turn.
+RememberSelectedMove:
+	ldh a, [hWhoseTurn]
+	and a
+	ld hl, wPlayerSelectedMove
+	jr z, .store
+	ld hl, wEnemySelectedMove
+.store
+	ld a, [de]
+	ld [hl], a
+	ret
+
 GetCurrentMove:
 	ldh a, [hWhoseTurn]
 	and a
@@ -5979,7 +6162,13 @@ GetCurrentMove:
 	ld bc, MOVE_LENGTH
 	call AddNTimes
 	ld a, BANK(Moves)
+	push de
 	call FarCopyData
+	pop de
+	call MakeOffensiveMoveHyperBeam
+	ld a, [de]
+	ld [wNameListIndex], a
+	call RememberSelectedMove
 
 	ld a, BANK(MoveNames)
 	ld [wPredefBank], a

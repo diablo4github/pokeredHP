@@ -268,6 +268,8 @@ ReadMove:
 	call AddNTimes
 	ld de, wEnemyMoveNum
 	call CopyData
+	ld de, wEnemyMoveNum
+	callfar MakeOffensiveMoveHyperBeam
 	pop bc
 	pop de
 	pop hl
